@@ -1,0 +1,187 @@
+---
+title: "Initial margin, default fund and default management for a clearing house of crypto futures and options"
+subtitle: "Model whitepaper, version 0.1.0"
+author:
+  - name: Rodrigo Hermont Ozon
+    affiliation: OQuant
+date: last-modified
+keywords: [initial margin, filtered historical simulation, expected shortfall, back-testing, procyclicality, Cover 2, default management]
+---
+
+```{python}
+import json
+from pathlib import Path
+import pandas as pd
+
+R = json.loads(Path("../results/results.json").read_text())
+def m(x): return f"{x/1e6:,.1f}"
+def k(x): return f"{x/1e3:,.0f}"
+def pct(x, d=1): return f"{100*x:.{d}f}%"
+cm, bt, A, S, L, B = R["current_margin"], R["backtest"], R["apc"], R["stress"], R["liquidation"], R["binary"]
+```
+
+# Purpose and scope
+
+This paper documents a margin and default-resources framework for a clearing house that clears
+bitcoin and ether futures and options. It states the models, the data, the assumptions, the
+back-testing and the limits, in the order a risk committee, an auditor or a regulator reviews
+them. Every figure comes from `results/results.json`, written by `python -m ccp.cli` on public
+market data, and is recomputed when the code or the data change.
+
+It is a demonstration on public data. No figure here is a margin requirement of any clearing
+house, and no model has had an independent validation.
+
+# Products and data
+
+* **Prices**: Coinbase Exchange daily closes, BTC-USD and ETH-USD, `{python} R["data"]["first"]`
+  to `{python} R["data"]["last"]` (`{python} f"{R['data']['days']:,}"` days).
+* **Options and futures**: a Deribit snapshot (`{python} R["data"]["snapshot"]` UTC) of every
+  listed option (`{python} f"{R['data']['options']:,}"`) and future
+  (`{python} R["data"]["futures"]`) with mark price, mark implied volatility and open interest,
+  and the order books of the futures.
+* **Implied volatility**: the Deribit DVOL index, daily, from `{python} R["data"]["dvol_first"]`.
+
+Data checks run before each margin run: gaps, non-positive prices, a mark implied volatility
+outside 5% to 400%, and an order book whose best bid is above its best ask stop the run.
+
+# Initial margin model
+
+**Method.** Filtered historical simulation [@baroneadesi1999]. Each asset's daily log return has
+a GARCH(1,1) with Student-t errors [@bollerslev1986]; returns divided by their conditional
+volatility give standardised residual vectors that keep the dependence between assets on the
+same day. A scenario draws two days of residual vectors (the margin period of risk), scales them
+by today's volatility forecast and adds them up. The margin is the 99% expected shortfall of the
+portfolio's loss across scenarios, a coherent measure [@acerbi2002].
+
+**Options.** Every option is revalued in full with Black-76 [@black1976] on each scenario of the
+forward and of implied volatility, so gamma and vega enter the margin. Each drawn day carries
+its own change of implied volatility: the DVOL change where DVOL exists, and before it the change
+predicted from that day's return by a regression on the overlap, plus a residual drawn from the
+overlap.
+
+**Today's margins**, US$ per position, `{python} f"{R['vol_now']['BTC']*100:.2f}"`% daily BTC
+volatility forecast:
+
+```{python}
+#| output: asis
+rows = [[n, k(v["es99"]), k(v["var99"])] for n, v in cm["linear"].items()]
+rows += [[n, k(v["es99"]), "", ] for n, v in cm["options"].items()]
+df = pd.DataFrame(rows, columns=["Position (US$ 1 m futures; options as named)", "99% ES, US$ thousand", "99% VaR, US$ thousand"])
+print(df.to_markdown(index=False))
+```
+
+Long US$ 1 m of BTC against short US$ 1 m of ETH needs more margin than the long BTC position
+alone, although the two move together (correlation 0.75 of standardised returns). ETH is a third
+more volatile and has its own right tail: its three largest two-day rises, in 2017, were 37% to
+47%, against 22% to 40% for BTC. A short leg carries that tail.
+
+**A SPAN-style benchmark.** A 16-scenario grid of price (±15%) and volatility (±15 points) with
+two extreme moves counted at 35% gives `{python} k(cm["options"]["Short BTC straddle (30 days, 10 BTC)"]["span_like"])`
+thousand for the short straddle, against `{python} k(cm["options"]["Short BTC straddle (30 days, 10 BTC)"]["es99"])`
+thousand by FHS. The grid does not respond to the market; FHS does.
+
+# Back-testing
+
+From 2019, the margin is set every other day from data up to that day only, and compared with
+the loss over the next two days (non-overlapping windows, so breaches are independent under the
+model). The tests use the 99% VaR: Kupiec [@kupiec1995] for the breach rate, Christoffersen
+[@christoffersen1998] for clustering, and the traffic light over the last 250 windows.
+
+```{python}
+#| output: asis
+rows = []
+for key, v in bt.items():
+    p, model = key.split(" | ")
+    rows.append([p, model, f"{v['kupiec']['breaches']} / {v['windows']}", f"{v['kupiec']['p']:.3f}",
+                 f"{v['christoffersen']['p']:.3f}", v["zone"], pct(v["margin_coverage"], 2), k(v["mean_margin"])])
+print(pd.DataFrame(rows, columns=["Portfolio", "Model", "VaR breaches", "Kupiec p", "Christoffersen p", "Zone", "ES coverage", "Mean margin, k"]).to_markdown(index=False))
+```
+
+FHS passes both tests on all three portfolios. Plain historical simulation breaches less than
+1% of the time: its window keeps the 2017 to 2020 crashes long after they pass, so it charges too
+much in calm years, and Kupiec rejects it at 5% for ETH and for the spread. That is the trade-off
+the next section measures.
+
+# Procyclicality
+
+A margin that jumps in a crisis drains liquidity from members when it is scarcest
+[@glasserman2018]. Over the back-test, for US$ 1 m long BTC:
+
+```{python}
+#| output: asis
+rows = [[n, f"{v['peak_to_trough']:.1f}x", "+" + pct(v["max_15d_increase"], 0), k(v["mean"]), v["breaches"]] for n, v in A["tools"].items()]
+print(pd.DataFrame(rows, columns=["Tool", "Peak to trough", "Largest 15-day increase", "Mean margin, k", "Margin breaches"]).to_markdown(index=False))
+```
+
+The stressed period is the 250-day window with the highest BTC volatility,
+`{python} A["stressed_window"][0]` to `{python} A["stressed_window"][1]`. The 25% weight on the
+stressed margin nearly halves the peak-to-trough ratio for 9% more margin on average; the buffer cuts
+the largest jump for 22% more. The choice is a policy decision for the risk committee, and the
+table is the input to it.
+
+# Stress testing and the default fund
+
+Ten synthetic members hold the live Deribit open interest, split at random on each side so the
+book nets to zero. Each member's margin is its FHS expected shortfall. Under each scenario (the
+six worst and six best two-day moves of BTC since 2016, and two hypothetical moves), the loss a
+member's margin does not cover is what the default fund must absorb if it fails. **Cover 2**, the
+sum of the two largest uncovered losses in the worst scenario [@duffie2011], is
+**US$ `{python} m(S["cover2"])` m** (`{python} S["worst_scenario"]`, members
+`{python} " and ".join(x.replace("Member ", "") for x in S["members_in_cover2"])`), against US$ `{python} m(S["total_margin"])` m of
+total margin. The historical March 2020 move gives almost as much. Concentrated positions drive
+the result, as @menkveld2017 warns: the two members with the largest net long BTC carry it.
+
+# Default management
+
+The largest member in Cover 2 holds US$ `{python} m(abs(L["btc_futures_usd"]))` m of net long BTC
+futures. The bid side of the BTC perpetual's book holds US$ `{python} m(L["book_depth_usd"])` m
+within its 1,000 visible levels, so a single market order cannot close it. Selling in slices
+over hours trades impact for price risk [@almgren2001]:
+
+```{python}
+#| output: asis
+rows = [[f"{s['hours']:g}", s["slices"], m(s["impact_usd"]), m(s["risk_usd"]), m(s["total_usd"]), "yes" if s["book_exhausted"] else "no"] for s in L["schedules"]]
+print(pd.DataFrame(rows, columns=["Hours", "Slices", "Impact, US$ m", "Price risk, US$ m", "Total, US$ m", "Book exhausted"]).to_markdown(index=False))
+```
+
+Where the book runs out (no slicing, or one hour), the impact shown counts only the part the
+visible book could fill, so it understates the cost. The cheapest schedule here is about four
+hours. The calculation assumes the book refills
+between slices, which is optimistic in a crisis; a default management auction, where members bid
+for the portfolio after its delta is hedged, is the alternative when the book is this thin.
+
+# Binary options
+
+Binary options pay a fixed amount if the underlying ends above a level. Priced from the live
+surface (a tight call spread on the interpolated smile), an at-the-money binary on the
+`{python} B["expiry"]` expiry is worth `{python} f"{[d for d in B['digitals'] if abs(d['K']/B['F']-1)<0.03][0]['surface']:.3f}"`
+per US$ 1, against `{python} f"{[d for d in B['digitals'] if abs(d['K']/B['F']-1)<0.03][0]['flat_atm']:.3f}"`
+with one volatility: the skew matters. The scenario margin of a short binary as a share of its
+maximum loss rises as expiry approaches:
+
+```{python}
+#| output: asis
+print(pd.DataFrame([[d["days"], pct(d["es_over_bound"], 0)] for d in B["margin_by_days"]], columns=["Days to expiry", "Scenario margin / maximum loss"]).to_markdown(index=False))
+```
+
+Within a week of expiry the scenario margin reaches the maximum loss, so collecting the full
+maximum loss is the right rule there; earlier, a scenario margin capped at the maximum loss
+frees collateral.
+
+# Governance and monitoring
+
+The model inventory, the change policy and the monitoring thresholds are in `docs/` and
+`config/monitoring.yml`. Each metric has amber and red levels and an escalation path (amber to
+the head of risk methodology within one business day, red to the CRO the same day and to the
+Risk Committee). CI runs the test suite on every change.
+
+# Limits
+
+* Prices and options come from one exchange and one snapshot; option back-testing needs a daily
+  history of the surface that is not public.
+* Members are synthetic; real member portfolios are more concentrated and more hedged.
+* The liquidation assumes the book refills between slices and ignores the information a large
+  seller gives away.
+* DVOL starts in 2024; earlier volatility changes are predicted from returns.
+
+# References

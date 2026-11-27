@@ -1,0 +1,28 @@
+# Ongoing monitoring of the margin model: metric, thresholds and who is told.
+# Amber escalates to the head of risk methodology within one business day; red to the CRO the
+# same day and to the Risk Committee at its next meeting (or an ad hoc meeting for capital).
+metrics:
+  var_breaches_last_250:
+    description: 99% VaR breaches over the last 250 non-overlapping two-day windows
+    amber: 5
+    red: 10
+  margin_coverage:
+    description: share of windows where the margin covered the realised two-day loss
+    amber_below: 0.99
+    red_below: 0.985
+  kupiec_p:
+    description: p-value of the Kupiec test on the full back-test
+    amber_below: 0.05
+    red_below: 0.01
+  christoffersen_p:
+    description: p-value of the Christoffersen independence test
+    amber_below: 0.05
+    red_below: 0.01
+  max_15d_margin_increase:
+    description: largest 15-day increase of the margin, a procyclicality metric
+    amber: 1.5
+    red: 3.0
+  cover2_to_fund:
+    description: Cover 2 requirement over the default fund held
+    amber: 0.9
+    red: 1.0
